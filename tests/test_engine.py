@@ -4,9 +4,11 @@ Runs anywhere (no Mac, no network, no API key needed):
     python3 -m unittest discover -s tests -v
 """
 
+import atexit
 import io
 import os
 import re
+import shutil
 import ssl
 import sys
 import tempfile
@@ -16,6 +18,13 @@ from pathlib import Path
 from unittest import mock
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))  # repo root
+
+if "granola_sync" not in sys.modules:
+    # Point every runtime file (log, state, lock) at a throwaway dir so
+    # tests never touch a real ~/.granola-sync.
+    _TEST_DIR = tempfile.mkdtemp(prefix="granola-sync-tests-")
+    atexit.register(shutil.rmtree, _TEST_DIR, True)
+    os.environ["GRANOLA_SYNC_DIR"] = _TEST_DIR
 
 import granola_sync as gs  # noqa: E402
 
@@ -163,40 +172,69 @@ class SelectUpdateCandidatesTests(unittest.TestCase):
         self.assertEqual([n["id"] for n in got], ["not_a", "not_b"])
 
 
+def snap(body="stored", mod="2026-11-28T100", attachments="0"):
+    return gs.NoteSnapshot(body=body, mod=mod, attachments=attachments)
+
+
 class PlanUpdateActionTests(unittest.TestCase):
     """The safety table: nothing uncertain may ever resolve to in_place."""
 
-    def entry(self, body):
-        return {"body_fp": gs.fingerprint(body), "updated_at": "2026-07-10"}
+    def entry(self, body="stored", mod="2026-11-28T100", attachments="0"):
+        return {"updated_at": "2026-07-10",
+                **gs.stamp_from_snapshot(snap(body, mod, attachments))}
 
     def test_untouched_note_updates_in_place(self):
         self.assertEqual(
-            gs.plan_update_action(self.entry("stored"), "ok", "stored"),
-            "in_place")
+            gs.plan_update_action(self.entry(), "ok", snap()), "in_place")
 
     def test_user_edited_note_gets_copy(self):
         self.assertEqual(
-            gs.plan_update_action(self.entry("stored"), "ok", "edited!"),
+            gs.plan_update_action(self.entry(), "ok", snap("edited!")),
             "copy")
 
     def test_pre_fingerprint_note_gets_copy(self):
         for old in ({}, {"body_fp": ""}):  # v1 and app-2.0.0 state entries
             self.assertEqual(
-                gs.plan_update_action(old, "ok", "anything"), "copy", old)
+                gs.plan_update_action(old, "ok", snap()), "copy", old)
+
+    def test_pre_2_1_6_entry_without_mod_date_gets_copy(self):
+        # Body fingerprint matches, but nothing proves attachments or
+        # checklist ticks weren't added: unprovable, so keep both.
+        legacy = {"body_fp": gs.fingerprint("stored"), "updated_at": "x"}
+        self.assertEqual(gs.plan_update_action(legacy, "ok", snap()), "copy")
+
+    def test_changed_modification_date_gets_copy(self):
+        # e.g. a checklist item ticked: body text identical, date moved.
+        self.assertEqual(gs.plan_update_action(
+            self.entry(), "ok", snap(mod="2026-11-28T200")), "copy")
+
+    def test_added_attachment_gets_copy(self):
+        self.assertEqual(gs.plan_update_action(
+            self.entry(), "ok", snap(attachments="1")), "copy")
+
+    def test_unreadable_metadata_gets_copy(self):
+        self.assertEqual(gs.plan_update_action(
+            self.entry(mod=""), "ok", snap(mod="")), "copy")
+        self.assertEqual(gs.plan_update_action(
+            self.entry(attachments=""), "ok", snap(attachments="")), "copy")
+
+    def test_stamp_of_unknown_note_blocks_in_place_forever(self):
+        entry = {"updated_at": "x", **gs.stamp_from_snapshot(None)}
+        self.assertEqual(gs.plan_update_action(entry, "ok", snap()), "copy")
 
     def test_deleted_note_is_respected(self):
         self.assertEqual(
-            gs.plan_update_action(self.entry("stored"), "none", None),
+            gs.plan_update_action(self.entry(), "none", None),
             "skip_deleted")
 
     def test_ambiguous_match_touches_nothing(self):
         self.assertEqual(
-            gs.plan_update_action(self.entry("stored"), "multi", None),
+            gs.plan_update_action(self.entry(), "multi", None),
             "skip_ambiguous")
 
     def test_missing_body_degrades_to_copy(self):
         self.assertEqual(
-            gs.plan_update_action(self.entry("stored"), "ok", None), "copy")
+            gs.plan_update_action(self.entry(), "ok", None), "copy")
 
 
 class HasContentTests(unittest.TestCase):
@@ -235,6 +273,17 @@ class StateTests(unittest.TestCase):
         self.path.write_text("{ not json")
         with self.assertRaises(gs.SyncError):
             gs.load_state(self.path)
+
+    def test_corrupt_state_advice_warns_against_deleting(self):
+        # Deleting state.json re-creates every note the user deleted from
+        # Apple Notes, so the advice must not call it safe.
+        self.path.write_text("{ not json")
+        with self.assertRaises(gs.SyncError) as ctx:
+            gs.load_state(self.path)
+        msg = str(ctx.exception)
+        self.assertNotIn("safe, just slow", msg)
+        self.assertIn("Don't just delete it", msg)
+        self.assertIn("re-create", msg)
 
     def test_synced_key_backfilled(self):
         self.path.write_text('{"last_auto_sync": "2026-07-11T08:00:00"}')
@@ -379,16 +428,24 @@ class TlsContextTests(unittest.TestCase):
         self.assertTrue(ctx.check_hostname)
 
 
+def fake_opener(**open_kwargs):
+    """A stand-in for gs._opener() whose .open() is a Mock — keeps these
+    tests off the network."""
+    opener = mock.Mock()
+    opener.open = mock.Mock(**open_kwargs)
+    return mock.patch.object(gs, "_opener", return_value=opener), opener
+
+
 class ApiGetErrorTests(unittest.TestCase):
     def test_cert_failure_raises_plain_error_without_retrying(self):
         reason = ssl.SSLCertVerificationError(1, "certificate verify failed")
         reason.verify_message = "unable to get local issuer certificate"
-        with mock.patch("urllib.request.urlopen",
-                        side_effect=urllib.error.URLError(reason)) as urlopen, \
-                mock.patch("time.sleep") as sleep:
+        patcher, opener = fake_opener(
+            side_effect=urllib.error.URLError(reason))
+        with patcher, mock.patch("time.sleep") as sleep:
             with self.assertRaises(gs.SyncError) as ctx:
                 gs.api_get("/notes", {}, "grn_test")
-        self.assertEqual(urlopen.call_count, 1)
+        self.assertEqual(opener.open.call_count, 1)
         sleep.assert_not_called()
         self.assertNotIsInstance(ctx.exception, gs.AuthError)
         self.assertIn("unable to get local issuer certificate",
@@ -398,9 +455,19 @@ class ApiGetErrorTests(unittest.TestCase):
     def test_401_raises_auth_error(self):
         err = urllib.error.HTTPError("https://x", 401, "Unauthorized", {},
                                      io.BytesIO(b""))
-        with mock.patch("urllib.request.urlopen", side_effect=err):
+        patcher, _ = fake_opener(side_effect=err)
+        with patcher:
             with self.assertRaises(gs.AuthError):
                 gs.api_get("/notes", {}, "grn_test")
+
+    def test_404_raises_api_http_error_with_code(self):
+        err = urllib.error.HTTPError("https://x", 404, "Not Found", {},
+                                     io.BytesIO(b"gone"))
+        patcher, _ = fake_opener(side_effect=err)
+        with patcher:
+            with self.assertRaises(gs.ApiHTTPError) as ctx:
+                gs.api_get("/notes/x", {}, "grn_test")
+        self.assertEqual(ctx.exception.code, 404)
 
 
 if __name__ == "__main__":

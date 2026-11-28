@@ -32,6 +32,8 @@ history, verified API schema, and dead ends already ruled out.
   `--inspect`; library: `run_sync()`, raises `SyncError`)
 - `app/granola_sync_app.py` — rumps menu-bar app wrapping the engine
 - `app/schedule_logic.py` — pure schedule math (unit-testable, no AppKit)
+- `app/v1_job.py` — verified switch-off of the legacy v1 launchd job
+  (launchctl bootout + disable, injectable runner, no AppKit)
 - `app/GranolaSync.spec` + `app/build.sh` — PyInstaller build (Mac only;
   work dirs in `~/Library/Caches/GranolaSyncBuild`, ships
   `app/dist/*.zip`; optional Developer ID signing + notarization via
@@ -51,8 +53,11 @@ history, verified API schema, and dead ends already ruled out.
   weekly by `.github/workflows/security-audit.yml`).
 - `scripts/release-preflight.sh` — pre-release security gate; must
   pass before a release build
-- Runtime state on user Macs: `~/.granola-sync/` (dir 700, api_key
-  chmod 600, state.json, config.json, sync.log) — shared by CLI and app
+- Runtime state on user Macs: `~/.granola-sync/` (dir 700, files 600:
+  api_key, state.json, config.json, sync.log; `sync.lock` is flock'd for
+  every real sync) — shared by CLI and app. Permissions are re-tightened
+  at the start of each sync. `state.json` holds `retry` (notes that
+  failed, re-attempted by id each run)
 
 ## Commands
 
