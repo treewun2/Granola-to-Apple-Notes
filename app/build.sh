@@ -50,9 +50,18 @@ mkdir -p "$CACHE_DIR"
 rm -rf "$VENV"
 "$PY" -m venv "$VENV"
 
-echo "==> Installing build dependencies (app/requirements-build.txt)"
-"$VENV/bin/pip" install --quiet --upgrade pip setuptools
-"$VENV/bin/pip" install --quiet -r "$SCRIPT_DIR/requirements-build.txt"
+# Hash-locked install: every package, transitive ones included, must
+# match a --hash in the lockfile or pip aborts. --build-constraint
+# carries the same check into the isolated env pip uses to build rumps'
+# sdist (rumps publishes no wheel), so its setuptools is verified too.
+# pip itself is not upgraded from PyPI: the venv keeps the pip bundled
+# with the build Python (ensurepip), which moves with the Python patch
+# releases check_build_freshness.py tracks. --build-constraint needs
+# pip >= 25.3 (Python 3.12.16 bundles 26.2.2).
+REQS="$SCRIPT_DIR/requirements-build.txt"
+echo "==> Installing build dependencies (app/requirements-build.txt, hash-checked)"
+"$VENV/bin/pip" install --quiet --disable-pip-version-check \
+    --require-hashes --build-constraint "$REQS" -r "$REQS"
 
 echo "==> Running PyInstaller"
 "$VENV/bin/pyinstaller" --noconfirm --clean \
