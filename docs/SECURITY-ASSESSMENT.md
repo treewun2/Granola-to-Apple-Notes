@@ -215,10 +215,18 @@ plus hardening gaps. All fixed in **v2.1.6** with unit tests
   wrote the note, and must both be unchanged for an in-place update.
   Entries written before v2.1.6 lack them, so each such note gets one
   keep-both copy on its next update (then the copy is tracked).
-  *Not yet verified against live Apple Notes:* that the modification
-  date stays stable after an iCloud round trip and that adding an
-  attachment changes the count. Both failure modes are safe (an extra
-  copy, never an overwrite) but would make in-place updates rarer.
+  *Verified live 2026-11-28* (iCloud account, throwaway notes in a
+  "Granola Test" folder, macOS 27.3): the modification date stayed
+  unchanged for 3–4 minutes after create, through the iCloud upload
+  and Notes' own re-save (see F11); adding a file attachment changed
+  the body, bumped the modification date and moved the attachment
+  count 0 → 2 (Notes counts more than one item per file); an
+  AppleScript text edit bumped the modification date. The
+  compare-and-set script wrote when the note was unchanged and refused
+  (writing nothing) on a stale modification date, a stale attachment
+  count, and bodies differing only in case or trailing whitespace.
+  *Not verified:* checklist ticks (not scriptable; the modification
+  date is the safeguard) and edits arriving from another device.
 - **F5 — State-file races (Medium).** `save_state` used a fixed
   `state.json.tmp`, and the app wrote `last_auto_sync` from the main
   thread while a sync thread could be writing — a lost update or a
@@ -263,6 +271,25 @@ plus hardening gaps. All fixed in **v2.1.6** with unit tests
   line is collapsed to one line, so a meeting title can't forge log
   entries; the corrupt-state advice no longer calls deleting
   `state.json` safe (it re-creates notes the user deleted).
+- **F11 — Notes rewrites a note's HTML a few seconds after each write
+  (Low: safe direction; found by the live check after v2.1.6 was
+  merged).** Right after a write, Notes reports emoji and CJK text
+  (anything drawn with a fallback font) as separate,
+  identically formatted elements, e.g. `<span s>Plain </span><span
+  s>✅</span><span s> text</span>`. About 7 s later it re-saves the
+  note and reports them merged (`<span s>Plain ✅ text</span>`). The
+  note looks the same and the modification date doesn't change. The
+  write-time fingerprint therefore never matched again for any note
+  containing such characters, so every update to it became a
+  keep-both copy. That's never an overwrite, but in-place updates didn't
+  work for those notes. This also affected v2.1.5, which fingerprinted the
+  immediate read-back too, and is why the July live test (no emoji)
+  passed. **Fixed** (unreleased v2.1.6): fingerprints are taken
+  over `canonical_body()`, which merges adjacent runs whose formatting
+  tags are byte-identical. Text, formatting and structure (`<br>`,
+  blocks) still count, so the check is no weaker. Unit tests use the real
+  before/after bodies; the live check re-run with the fix passed every
+  scenario.
 
 Accepted risks R1–R5 re-judged: unchanged. R1's cap ("an extra copy
 or a skipped sync, never an overwrite") now rests on the stronger

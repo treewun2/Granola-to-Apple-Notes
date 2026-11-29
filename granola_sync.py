@@ -444,13 +444,65 @@ def rev_marker(rev: str) -> str:
     return f"{REV_MARKER_PREFIX} {rev}"
 
 
+# Right after a write, Notes reports emoji / CJK runs (text drawn with a
+# fallback font) as separate, identically formatted elements, e.g.
+#   <span s>Plain </span><span s>✅</span><span s> text</span>
+# ~7 s later it re-saves the note and reports the same runs merged:
+#   <span s>Plain ✅ text</span>
+# Same note, same rendering, modification date unchanged (verified live
+# on macOS 27.3, 2026-11-28). Fingerprints are taken over a canonical form
+# with such adjacent identical runs merged, so both reports hash alike.
+# Only boundaries between runs with byte-identical formatting are dropped;
+# any change to text or formatting still changes the fingerprint.
+_RUN_TAGS = r"(?:b|i|u|s|em|strong|strike|font|span|sub|sup|tt)"
+_ADJACENT_RUNS = re.compile(
+    r"((?:<" + _RUN_TAGS + r"\b[^<>]*>)+)"   # a run's opening tags
+    r"([^<]*)"                                 # its text
+    r"((?:</" + _RUN_TAGS + r">)+)"            # its closing tags
+    r"\1")                                     # the same opening tags again
+_RUN_OPEN_TAG = re.compile(r"<" + _RUN_TAGS + r"\b[^<>]*>")
+_TAG_NAME = re.compile(r"</?([A-Za-z]+)")
+
+
+def _opening_tags_start(body: str, end: int) -> int:
+    """Start of the unbroken sequence of run opening tags ending at `end`."""
+    start = end
+    while start > 0 and body[start - 1] == ">":
+        lt = body.rfind("<", 0, start - 1)
+        if lt < 0 or not _RUN_OPEN_TAG.fullmatch(body, lt, start):
+            break
+        start = lt
+    return start
+
+
+def canonical_body(body: str) -> str:
+    """Merge adjacent runs whose formatting tags are identical (see above)."""
+    pos = 0
+    while True:
+        m = _ADJACENT_RUNS.search(body, pos)
+        if m is None:
+            return body
+        opens = [t.lower() for t in _TAG_NAME.findall(m.group(1))]
+        closes = [t.lower() for t in _TAG_NAME.findall(m.group(3))]
+        if closes == opens[::-1]:
+            # Drop "</...><same opening tags>" between the two runs. The
+            # merged run may now merge with the next one, or (as the text
+            # of an enclosing run) let that run merge: rescan from the
+            # opening tags just before it.
+            body = body[:m.start()] + m.group(1) + m.group(2) + body[m.end():]
+            pos = _opening_tags_start(body, m.start())
+        else:
+            pos = m.start() + 1  # closers don't pair up: not one run
+
+
 def fingerprint(body: str) -> str:
     """Fingerprint of a note body as READ BACK from Apple Notes (Notes
     normalizes HTML on ingest, so always fingerprint the read-back form,
-    never the HTML we wrote)."""
+    never the HTML we wrote), canonicalized by canonical_body()."""
     # surrogateescape: read-back text is decoded the same way, so any
     # stray non-UTF-8 byte from osascript still hashes deterministically.
-    return hashlib.sha256(body.encode("utf-8", "surrogateescape")).hexdigest()
+    return hashlib.sha256(canonical_body(body).encode(
+        "utf-8", "surrogateescape")).hexdigest()
 
 
 class NoteSnapshot(NamedTuple):

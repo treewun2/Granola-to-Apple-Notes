@@ -140,6 +140,81 @@ class UpdatedCopyTests(unittest.TestCase):
         self.assertNotEqual(gs.fingerprint("abc"), gs.fingerprint("abd"))
 
 
+S = '<span style="font-size: 16px">'
+H = '<b><font face=".AppleSystemUIFontBold"><span style="font-size: 29px">'
+H_END = '</span></font></b>'
+
+
+class CanonicalBodyTests(unittest.TestCase):
+    """Notes reports emoji/CJK as separate runs right after a write and
+    merged ~7 s later (live-verified 2026-11-28). Both must fingerprint
+    the same, or every note with an emoji would lose in-place updates."""
+
+    # Pairs copied from real read-backs: immediately after create -> 7 s on.
+    PAIRS = [
+        (f"<div>{S}Plain paragraph &amp é </span>{S}✅</span>{S}.</span></div>",
+         f"<div>{S}Plain paragraph &amp é ✅.</span></div>"),
+        (f"<div>{H}LIVE TEST E {H_END}{H}🧪{H_END}{H} (x) — 2026-11-28{H_END}"
+         "</div>",
+         f"<div>{H}LIVE TEST E 🧪 (x) — 2026-11-28{H_END}</div>"),
+        (f"<li>{S}CJK </span>{S}日本語</span>{S} and </span>{S}中文</span>"
+         f"{S} text</span></li>",
+         f"<li>{S}CJK 日本語 and 中文 text</span></li>"),
+        (f"<div>{S}with </span>{S}👍🏽</span>{S} and </span>{S}👨‍👩‍👧</span>"
+         f"{S} family.</span></div>",
+         f"<div>{S}with 👍🏽 and 👨‍👩‍👧 family.</span></div>"),
+    ]
+
+    def test_split_and_merged_reports_fingerprint_alike(self):
+        for split, merged in self.PAIRS:
+            with self.subTest(merged=merged[:40]):
+                self.assertEqual(gs.canonical_body(split), merged)
+                self.assertEqual(gs.fingerprint(split), gs.fingerprint(merged))
+
+    def test_differently_formatted_runs_are_not_merged(self):
+        # Real read-back: the emoji lost its bold. That's a formatting
+        # difference, so it must stay visible to the fingerprint.
+        body = (f"<li><b>{S}bold with emoji </span></b>{S}⭐</span>"
+                f"<b>{S} inside</span></b></li>")
+        self.assertEqual(gs.canonical_body(body), body)
+        bolded = f"<li><b>{S}bold with emoji ⭐ inside</span></b></li>"
+        self.assertNotEqual(gs.fingerprint(body), gs.fingerprint(bolded))
+
+    def test_size_or_style_change_still_detected(self):
+        big = S.replace("16px", "24px")
+        self.assertNotEqual(gs.fingerprint(f"{S}a</span>{S}b</span>"),
+                            gs.fingerprint(f"{S}a</span>{big}b</span>"))
+        self.assertNotEqual(gs.fingerprint(f"{S}ab</span>"),
+                            gs.fingerprint(f"<b>{S}ab</span></b>"))
+
+    def test_text_change_still_detected(self):
+        self.assertNotEqual(gs.fingerprint(f"{S}a</span>{S}b</span>"),
+                            gs.fingerprint(f"{S}a</span>{S}c</span>"))
+
+    def test_line_breaks_and_blocks_are_not_runs(self):
+        # <br> and block elements are structure, never merged away.
+        for body in (f"{S}a<br></span>{S}b</span>",
+                     f"<div>{S}a</span></div><div>{S}b</span></div>",
+                     "<b>a</b><br><b>b</b>"):
+            self.assertEqual(gs.canonical_body(body), body)
+
+    def test_unpaired_closers_are_left_alone_but_later_runs_merge(self):
+        # "</span></b>" doesn't close just "<span>", so that pair isn't one
+        # run — but the identical runs after it still merge.
+        body = f"<b>{S}a</span></b>{S}b</span>{S}c</span>"
+        self.assertEqual(gs.canonical_body(body),
+                         f"<b>{S}a</span></b>{S}bc</span>")
+
+    def test_inner_merge_enables_outer_merge(self):
+        body = f"<b>{S}a</span>{S}b</span></b><b>{S}c</span></b>"
+        self.assertEqual(gs.canonical_body(body), f"<b>{S}abc</span></b>")
+
+    def test_idempotent(self):
+        for split, _ in self.PAIRS:
+            once = gs.canonical_body(split)
+            self.assertEqual(gs.canonical_body(once), once)
+
+
 class SelectUpdateCandidatesTests(unittest.TestCase):
     SYNCED = {"not_a": {"updated_at": "2026-07-10T00:00:00Z"},
               "not_b": {"updated_at": "2026-07-11T00:00:00Z"}}
