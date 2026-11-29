@@ -60,8 +60,8 @@ app = BUNDLE(
         # Menu-bar only: no Dock icon, no app switcher entry.
         "LSUIElement": True,
         "CFBundleName": "Granola Sync",
-        "CFBundleShortVersionString": "2.1.5",
-        "CFBundleVersion": "2.1.5",
+        "CFBundleShortVersionString": "2.1.6",
+        "CFBundleVersion": "2.1.6",
         # Required for the macOS Automation (TCC) prompt to appear when
         # the app first drives Notes / System Events via AppleScript.
         "NSAppleEventsUsageDescription":

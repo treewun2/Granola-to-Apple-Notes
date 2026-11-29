@@ -1,8 +1,10 @@
 # Security Assessment — Granola Sync
 
-**Last full assessment: 2026-07-12** (v2.1.2, pre-notarization).
-**Signing update 2026-07-13** (v2.1.4): Developer ID + notarization
-live; R2 experiment resolved and R5 closed — see those entries.
+**Last full assessment: 2026-11-27** (v2.1.5 code; fixes ship in
+v2.1.6 — see [Reassessment 2026-11-27](#reassessment-2026-11-27)).
+Previous: 2026-07-12 (v2.1.2, pre-notarization); signing update
+2026-07-13 (v2.1.4): Developer ID + notarization live, R2 experiment
+resolved and R5 closed — see those entries.
 This document is both the current assessment and the template for
 repeating it — see [Reassessment process](#reassessment-process) at
 the end. Day-to-day automation that keeps the assessment honest is
@@ -29,7 +31,8 @@ described in [SECURITY-PROCESS.md](SECURITY-PROCESS.md).
 Granola API (remote, attacker-influenceable content)
       │  HTTPS GET only, Bearer grn_ key
       ▼
-granola_sync.py (engine) ──── ~/.granola-sync/ (key 600, state, log)
+granola_sync.py (engine) ──── ~/.granola-sync/ (dir 700; key, state,
+      │                          config, log 600; sync.lock flock)
       │  osascript, args via argv
       ▼
 Apple Notes (iCloud account, folder "Granola")
@@ -68,6 +71,12 @@ damaging the user's Apple Notes.
   were created with default 755 permissions. **Fixed:** the directory
   is created `0o700` everywhere the engine creates it. Existing
   installs: `chmod 700 ~/.granola-sync` (added to INSTALL.md).
+  **Correction (2026-11-27):** this fix was *not* effective for
+  existing installs. `mkdir(mode=0o700, exist_ok=True)` never changes
+  an existing directory, so every v1 install (755) stayed
+  world-readable unless the user ran the manual chmod, and files the
+  engine created later followed the umask (644). Fixed for real in
+  v2.1.6 — see F6 below.
 - **A3 — Build dependencies not pinned/audited.** `build.sh`
   installed an unpinned `pyinstaller` — a compromised or vulnerable
   release would ship inside the app. **Fixed:** exact pins in
@@ -87,13 +96,16 @@ damaging the user's Apple Notes.
 - **HTML injection into Apple Notes:** every path from API text to
   note body goes through `html.escape()` (`_inline()`, title, id/rev
   markers). Unit test `test_html_in_source_is_escaped` pins this.
-- **AppleScript injection:** all six scripts receive values via
+- **AppleScript injection:** every script receives values via
   `on run argv` / `osascript -e script arg1 arg2...`. Nothing is ever
   string-interpolated into script source. No `shell=True` anywhere.
+  (Re-checked 2026-11-27, including the new compare-and-set script and
+  the v1 launchd switch-off, which runs `launchctl` with argv lists.)
 - **Key never logged:** log lines carry titles/IDs/HTTP codes only;
   error paths reference the key *file path*, never the key. The key
   travels only in the `Authorization` header to the hardcoded
-  `https://public-api.granola.ai/v1`.
+  `https://public-api.granola.ai/v1` — and since v2.1.6 redirects are
+  refused, so it can't be forwarded elsewhere (F7).
 - **TLS:** `urllib.request` against an https URL verifies
   certificates by default; the URL is a module constant, so no
   scheme/host injection (bandit B310 is a false positive here).
@@ -109,9 +121,13 @@ damaging the user's Apple Notes.
   Reading the Keychain would need `truststore`, a dependency change
   for the maintainer to decide.
 - **Destructive-action surface:** there is no delete code path at
-  all; in-place edits require a SHA-256 fingerprint match proving the
-  tool wrote the current body (`plan_update_action` decision table is
-  unit-tested to never resolve an uncertain case to overwrite).
+  all; in-place edits require a SHA-256 body fingerprint match plus an
+  unchanged modification date and attachment count, all recorded from
+  the note the tool itself wrote, re-checked inside the same
+  AppleScript that writes (`plan_update_action` decision table is
+  unit-tested to never resolve an uncertain case to overwrite). The
+  2026-11-27 review found two holes in the earlier version of this
+  gate (F1, F3/F4); both are fixed in v2.1.6.
 - **Repo hygiene:** git history contains source files only (checked
   2026-07-12) — no keys, state files, or build artifacts ever
   committed. `.gitignore` covers `app/dist/`, `HANDOFF.md`, caches.
@@ -149,6 +165,108 @@ damaging the user's Apple Notes.
   lives only in the maintainer's login keychain (backed up as an
   encrypted .p12, never in the repo or CI — deliberate; see the
   distribution-channel asset above).
+
+## Reassessment 2026-11-27
+
+Trigger: periodic review of the v2.1.5 code (an independent code
+review, then each finding checked against the source by the
+maintainer's session). No injection holes and no way to leak the key
+to a third party were found. The findings are **data-safety** bugs:
+ways the tool could overwrite a user's edits or silently lose a note,
+plus hardening gaps. All fixed in **v2.1.6** with unit tests
+(`tests/test_sync_safety.py`, `tests/test_v1_job.py`,
+`tests/test_engine.py`).
+
+- **F1 — Update mode adopted another copy as "untouched" (High:
+  data loss).** When the "(updated)" copy for a new revision already
+  existed — typically created by a second Mac on the same iCloud
+  account, then edited by the user — the engine fingerprinted whatever
+  was there and recorded it as its own. The next Granola edit then
+  replaced that note in place, discarding the user's edits.
+  **Fixed:** only a copy created by the current run is fingerprinted;
+  a pre-existing copy gets an empty record, so later updates always
+  take the keep-both path.
+- **F2 — Failed notes were never retried (Medium: silent loss).**
+  Pass 1 fetches with `created_after` = newest synced note, and
+  failures weren't recorded, so a note that failed while a newer one
+  succeeded fell outside every later fetch. Pass 2 likewise advanced
+  `update_watermark` past failed updates. **Fixed:** failures are kept
+  in `state["retry"]` and re-attempted by id every run (404/410 drops
+  the entry; other per-note 4xx count as that note's failure instead
+  of aborting the sync). Stats carry `retried` / `retry_pending`; the
+  app's "Recent Sync Results" mentions pending retries. The watermark
+  and `created_after` math are pure, unit-tested functions.
+- **F3 — Read→write gap in in-place updates (Medium).** The
+  fingerprint check and the body replacement were separate `osascript`
+  calls, so an edit made between them was overwritten. **Fixed:** one
+  AppleScript re-reads the note and writes only if body, modification
+  date and attachment count still exactly match what was just
+  verified (all values via argv; `considering case`). A mismatch
+  writes nothing and degrades to a keep-both copy. Output is read as
+  raw bytes so CR line endings survive the round trip.
+  *Residual:* Notes has no transactions; an edit landing in the
+  milliseconds between that script's re-check and its write is still
+  possible.
+- **F4 — Body fingerprint can miss attachments and checklist ticks
+  (Medium).** The AppleScript `body` doesn't necessarily reflect
+  attachments or checklist state. **Fixed:** the note's modification
+  date (built from date components, locale-independent) and attachment
+  count are recorded at write time, read back in the same script that
+  wrote the note, and must both be unchanged for an in-place update.
+  Entries written before v2.1.6 lack them, so each such note gets one
+  keep-both copy on its next update (then the copy is tracked).
+  *Not yet verified against live Apple Notes:* that the modification
+  date stays stable after an iCloud round trip and that adding an
+  attachment changes the count. Both failure modes are safe (an extra
+  copy, never an overwrite) but would make in-place updates rarer.
+- **F5 — State-file races (Medium).** `save_state` used a fixed
+  `state.json.tmp`, and the app wrote `last_auto_sync` from the main
+  thread while a sync thread could be writing — a lost update or a
+  clobbered temp file. Nothing stopped the legacy CLI and the app
+  syncing at once. **Fixed:** unique `mkstemp` temp + `fsync` +
+  atomic replace for state and config; a non-blocking `flock` on
+  `~/.granola-sync/sync.lock` held for every real sync and for the
+  app's state writes (a second sync gets `SyncBusyError`, shown as
+  "already running", not as a failure); the app defers schedule
+  stamps made mid-sync. *Residual:* pre-2.1.6 copies of the CLI don't
+  take the lock.
+- **F6 — Permissions on existing installs (Low–Medium).** See the A2
+  correction above. **Fixed:** every sync chmods the data dir to 700
+  and the key/state/config/log files (and the legacy
+  `launchd.*.log`) to 600, without following symlinks; new files are
+  created 600 explicitly, and the CLI and app set `umask(0o077)`.
+- **F7 — `Authorization` header followed redirects (Low).** urllib
+  copies all headers to a redirect target. **Fixed:** the API opener
+  refuses every redirect with a `SyncError` (unit-tested against a
+  local server: the redirect target never receives a request).
+- **F8 — v1 LaunchAgent switch-off failed silently (Low).** The app
+  ran `launchctl unload -w`, ignored the result and logged success;
+  on the maintainer's Mac the job was still loaded with no disabled
+  override months later (confirmed 2026-11-28). **Fixed:**
+  `launchctl bootout gui/<uid> <plist>` + `launchctl disable
+  gui/<uid>/<label>`, then verified with `launchctl print` /
+  `print-disabled`; success is logged only when verified, otherwise
+  the user gets the exact Terminal commands. The app re-offers while
+  the job is still active unless the user chose "Leave It".
+- **F9 — Re-enabling update mode reused a stale watermark (Low).**
+  Contradicted the in-app promise that earlier edits aren't
+  back-filled. **Fixed:** the app stamps `update_mode_enabled_at` in
+  config when the mode is switched on; the engine restarts tracking
+  when it differs from state. While fixing this, the arming step was
+  found to start below edits made to *older* notes (it only saw
+  synced entries and newly listed notes), so first-time enabling
+  could back-fill too; it now also asks the API for anything updated
+  since and arms at the newest.
+- **F10 — Small items.** API-key entry uses a secure text field;
+  note ids are fully percent-encoded in the detail URL
+  (`quote(safe="")`); API responses over 10 MB are refused; every log
+  line is collapsed to one line, so a meeting title can't forge log
+  entries; the corrupt-state advice no longer calls deleting
+  `state.json` safe (it re-creates notes the user deleted).
+
+Accepted risks R1–R5 re-judged: unchanged. R1's cap ("an extra copy
+or a skipped sync, never an overwrite") now rests on the stronger
+gate above.
 
 ## Reassessment process
 
