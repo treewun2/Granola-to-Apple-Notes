@@ -102,6 +102,7 @@ echo "== 5/9 Static analysis (bandit, medium+ severity)"
 if [ -x "$TOOLS_VENV/bin/bandit" ]; then
     if "$TOOLS_VENV/bin/bandit" -q --severity-level medium \
             -r granola_sync.py app/granola_sync_app.py app/schedule_logic.py \
+            app/v1_job.py \
             >"$WORK/bandit.txt" 2>&1; then
         ok "bandit: no medium/high findings"
     else

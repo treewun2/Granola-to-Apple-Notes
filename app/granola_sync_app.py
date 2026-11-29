@@ -19,6 +19,7 @@ Build the .app:      app/build.sh  (must run on a Mac)
 """
 
 import datetime
+import os
 import queue
 import re
 import subprocess
@@ -35,9 +36,10 @@ import rumps  # noqa: E402
 
 import granola_sync as engine  # noqa: E402
 import schedule_logic as sl  # noqa: E402
+import v1_job  # noqa: E402
 
 APP_NAME = "Granola Sync"
-APP_VERSION = "2.1.5"
+APP_VERSION = "2.1.6"
 
 # Menu-bar icon: black template PNG (spiral → arrow → note), drawn at
 # 35x16 pt. macOS recolors template images for dark mode / highlight.
@@ -156,6 +158,10 @@ class GranolaSyncApp(rumps.App):
         self._modal_depth = 0
         self._first_sync_pending = False
         self._last_tick_error = None
+        # A schedule-clock restart picked while a sync runs. state.json is
+        # only written under the engine's sync lock, never mid-sync from
+        # this (main) thread, so the stamp waits here until it's free.
+        self._pending_schedule_stamp = None
 
         self.mi_sync = rumps.MenuItem("Sync Now", callback=self.on_sync_now)
         self.mi_last = rumps.MenuItem("Starting up…")
@@ -284,6 +290,8 @@ class GranolaSyncApp(rumps.App):
                 dry_run=False, trigger=trigger,
                 progress=lambda msg: self._events.put(("progress", msg)))
             self._events.put(("sync_done", trigger, stats))
+        except engine.SyncBusyError as e:
+            self._events.put(("sync_busy", trigger, str(e)))
         except engine.SyncError as e:
             self._events.put(("sync_fatal", trigger, str(e)))
         except Exception as e:  # bug net: the app must survive anything here
@@ -293,28 +301,59 @@ class GranolaSyncApp(rumps.App):
         self._sync_thread = None
         self.mi_sync.title = "Sync Now"
         self.mi_sync.set_callback(self.on_sync_now)
+        self._apply_pending_schedule_stamp()
+
+    def _apply_pending_schedule_stamp(self):
+        """Write a deferred schedule-clock restart, if any, once no sync
+        holds the lock. If one does (e.g. the command-line tool), keep it
+        pending; the next schedule check tries again."""
+        if self._pending_schedule_stamp is None or self._is_syncing():
+            return
+        try:
+            with engine.sync_lock():
+                state = engine.load_state()
+                state["last_auto_sync"] = self._pending_schedule_stamp
+                engine.save_state(state)
+            self._pending_schedule_stamp = None
+        except engine.SyncBusyError:
+            pass
+        except engine.SyncError:
+            self._pending_schedule_stamp = None  # corrupt state: shown in stats
 
     def _maybe_scheduled_sync(self):
         if self._is_syncing() or not engine.API_KEY_FILE.exists():
             return
+        due = False
         try:
-            state = engine.load_state()
+            # Under the sync lock: the command-line tool may be running,
+            # and state.json must only ever have one writer at a time.
+            with engine.sync_lock():
+                state = engine.load_state()
+                if self._pending_schedule_stamp is not None:
+                    state["last_auto_sync"] = self._pending_schedule_stamp
+                    self._pending_schedule_stamp = None
+                    engine.save_state(state)
+                last_auto = None
+                raw = state.get("last_auto_sync")
+                if raw:
+                    try:
+                        last_auto = datetime.datetime.fromisoformat(raw)
+                    except ValueError:
+                        pass
+                due = sl.is_sync_due(self.config.get("schedule"), last_auto,
+                                     datetime.datetime.now())
+                if due:
+                    # Stamp at fire time (like launchd): a failed run waits
+                    # for the next scheduled instant rather than retrying
+                    # every tick.
+                    state["last_auto_sync"] = datetime.datetime.now().isoformat(
+                        timespec="seconds")
+                    engine.save_state(state)
+        except engine.SyncBusyError:
+            return  # another sync is running; check again next time
         except engine.SyncError:
             return  # surfaced to the user via _refresh_stats
-        last_auto = None
-        raw = state.get("last_auto_sync")
-        if raw:
-            try:
-                last_auto = datetime.datetime.fromisoformat(raw)
-            except ValueError:
-                pass
-        if sl.is_sync_due(self.config.get("schedule"), last_auto,
-                          datetime.datetime.now()):
-            # Stamp at fire time (like launchd): a failed run waits for the
-            # next scheduled instant rather than retrying every tick.
-            state["last_auto_sync"] = datetime.datetime.now().isoformat(
-                timespec="seconds")
-            engine.save_state(state)
+        if due:
             self._start_sync("scheduled")
 
     # ------------------------------------------------------------ event pump
@@ -362,6 +401,17 @@ class GranolaSyncApp(rumps.App):
                             "Notes → “Granola” folder (iCloud).\n\nFrom now "
                             "on it syncs on your schedule. See “Sync "
                             "Automatically” in the menu.")
+
+            elif kind == "sync_busy":
+                # Another sync (usually the command-line tool) holds the
+                # lock. Not a failure: no error badge, no lost data.
+                _, trigger, message = event
+                self._sync_finished()
+                self._refresh_stats()
+                engine.log(f"SKIPPED ({trigger}): {message}")
+                if trigger == "manual":
+                    with self._modal():
+                        rumps.alert("A sync is already running", message)
 
             elif kind == "sync_fatal":
                 _, trigger, message = event
@@ -411,25 +461,69 @@ class GranolaSyncApp(rumps.App):
 
     # ------------------------------------------------------------- startup
 
+    def _active_v1_plists(self) -> list:
+        """v1 LaunchAgent plists whose job would still run (loaded now,
+        or not disabled so it reloads at login)."""
+        active = []
+        for plist in V1_PLISTS:
+            if not plist.exists():
+                continue
+            try:
+                if v1_job.is_active(*v1_job.job_status(v1_job.job_label(plist))):
+                    active.append(plist)
+            except (OSError, subprocess.SubprocessError) as e:
+                engine.log(f"WARNING: couldn't check the v1 launchd job: {e}")
+        return active
+
+    def _offer_v1_switch_off(self):
+        """Offer to turn off the legacy v1 launchd job. Asked again on later
+        launches while the job is still active, unless the user chose
+        “Leave It” (earlier versions could report success without the job
+        actually stopping, so their “prompted” flag isn't trusted)."""
+        if self.config.get("v1_plist_declined"):
+            return
+        active = self._active_v1_plists()
+        if not active:
+            return
+        self.config["v1_plist_prompted"] = True
+        if rumps.alert(
+                "Old daily sync job found",
+                "This Mac still has the v1 “granola-sync” launchd "
+                "job (daily at 8:00 AM). The app now handles "
+                "scheduling itself, so the old job should be turned "
+                "off. Otherwise both will run (harmless thanks to "
+                "the duplicate checks, but wasteful).\n\n"
+                "Turn the old job off now?",
+                ok="Turn It Off", cancel="Leave It") != 1:
+            self.config["v1_plist_declined"] = True
+            engine.save_config(self.config)
+            return
+        engine.save_config(self.config)
+        failed = []
+        for plist in active:
+            try:
+                ok, detail = v1_job.turn_off(plist)
+            except (OSError, subprocess.SubprocessError) as e:
+                ok, detail = False, f"{plist.name}: {e}"
+            if ok:
+                engine.log(f"Disabled v1 LaunchAgent ({detail})")
+            else:
+                engine.log(f"WARNING: couldn't turn off the v1 LaunchAgent "
+                           f"({detail})")
+                failed.append(plist)
+        if failed:
+            commands = "\n".join(v1_job.manual_commands(p) for p in failed)
+            rumps.alert(
+                "Couldn't turn off the old job",
+                "macOS didn't confirm the old daily job was switched off, "
+                "so it may still run (harmless, just wasteful). To turn it "
+                "off yourself, paste these lines into Terminal:\n\n"
+                f"{commands}\n\n"
+                "Granola Sync will offer again next time it starts.")
+
     def _startup_once(self):
         with self._modal():
-            v1_plist = next((p for p in V1_PLISTS if p.exists()), None)
-            if v1_plist and not self.config.get("v1_plist_prompted"):
-                self.config["v1_plist_prompted"] = True
-                engine.save_config(self.config)
-                if rumps.alert(
-                        "Old daily sync job found",
-                        "This Mac still has the v1 “granola-sync” launchd "
-                        "job (daily at 8:00 AM). The app now handles "
-                        "scheduling itself, so the old job should be turned "
-                        "off. Otherwise both will run (harmless thanks to "
-                        "the duplicate checks, but wasteful).\n\n"
-                        "Turn the old job off now?",
-                        ok="Turn It Off", cancel="Leave It") == 1:
-                    subprocess.run(
-                        ["launchctl", "unload", "-w", str(v1_plist)],
-                        capture_output=True)
-                    engine.log("Disabled v1 LaunchAgent via app migration prompt")
+            self._offer_v1_switch_off()
             if not engine.API_KEY_FILE.exists():
                 rumps.alert(
                     "Welcome to Granola Sync",
@@ -452,6 +546,13 @@ class GranolaSyncApp(rumps.App):
         if mode == self.config.get("sync_mode", "one_time"):
             return
         self.config["sync_mode"] = mode
+        if mode == "update_changed":
+            # Tells the engine to restart update tracking at the next sync
+            # rather than reuse a watermark from an earlier stint, which
+            # would back-fill edits made while the mode was off. (Config
+            # only: the engine owns state.json, so nothing races a sync.)
+            self.config["update_mode_enabled_at"] = (
+                datetime.datetime.now().isoformat(timespec="seconds"))
         engine.save_config(self.config)
         self._refresh_schedule_ui()
         if mode == "update_changed":
@@ -492,15 +593,13 @@ class GranolaSyncApp(rumps.App):
 
     def _arm_schedule_and_save(self):
         """Persist settings and restart the schedule clock from now, so a
-        just-picked schedule never counts as already missed."""
+        just-picked schedule never counts as already missed. The state
+        write is deferred while a sync runs (see _pending_schedule_stamp);
+        the schedule check applies it before deciding anything is due."""
         engine.save_config(self.config)
-        try:
-            state = engine.load_state()
-            state["last_auto_sync"] = datetime.datetime.now().isoformat(
-                timespec="seconds")
-            engine.save_state(state)
-        except engine.SyncError:
-            pass  # corrupt state is surfaced by the stats line
+        self._pending_schedule_stamp = datetime.datetime.now().isoformat(
+            timespec="seconds")
+        self._apply_pending_schedule_stamp()
 
     def on_toggle_login(self, sender):
         bundle = frozen_app_bundle()
@@ -539,7 +638,7 @@ class GranolaSyncApp(rumps.App):
                             "Settings → API → Create new key.\n(API keys "
                             "require a Granola Business or Enterprise plan.)",
                     default_text="", ok="Save", cancel="Cancel",
-                    dimensions=(340, 24)).run()
+                    dimensions=(340, 24), secure=True).run()
                 if resp.clicked != 1:
                     return
                 key = resp.text.strip()
@@ -627,10 +726,15 @@ class GranolaSyncApp(rumps.App):
             counts.append(f"{refreshed} updated")
         counts.append(f"{failed} failed")
         header = f"Last sync: {when}" + (f" ({source})" if source else "")
-        return (f"{header}\n"
+        text = (f"{header}\n"
                 f"{', '.join(counts)}.\n"
                 f"{last.get('fetched', 0)} notes checked in Granola, "
                 f"{total} synced in total.")
+        pending = last.get("retry_pending", 0)
+        if pending:
+            text += (f"\n{pending} note{'' if pending == 1 else 's'} that "
+                     "couldn't be synced will be tried again next sync.")
+        return text
 
     def _log_tail(self, n: int) -> list:
         """The last n non-empty log lines, timestamps trimmed to the time
@@ -663,6 +767,7 @@ class GranolaSyncApp(rumps.App):
 
 
 def main():
+    os.umask(0o077)  # files the app creates are owner-only
     GranolaSyncApp().run()
 
 
