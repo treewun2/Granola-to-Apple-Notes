@@ -4,13 +4,35 @@
 # Part of the security process — see docs/SECURITY-PROCESS.md.
 version: 2
 updates:
+  # app/requirements-build.txt is a hash-locked file: Dependabot rewrites
+  # the version and the --hash lines together. Transitive deps are pinned
+  # there too, so they're grouped to keep the PR count down and to move
+  # packages that depend on each other in one PR.
   - package-ecosystem: pip
     directory: "/app" # watches app/requirements-build.txt
     schedule:
       interval: weekly
       day: monday
     labels: [security]
+    groups:
+      # Build-host only: PyInstaller and what it pulls in. (The PyInstaller
+      # bootloader does ship inside the .app.)
+      pyinstaller:
+        patterns:
+          - "pyinstaller"
+          - "pyinstaller-hooks-contrib"
+          - "macholib"
+          - "altgraph"
+          - "packaging"
+          - "setuptools"
+      # Ships inside the .app under rumps: smoke-test the built app before
+      # merging. rumps itself stays ungrouped (same rule, own PR).
+      pyobjc:
+        patterns:
+          - "pyobjc*"
 
+  # Workflows pin actions to full commit SHAs with a "# vX.Y.Z" comment;
+  # Dependabot bumps the SHA and the comment together.
   - package-ecosystem: github-actions
     directory: "/"
     schedule:
