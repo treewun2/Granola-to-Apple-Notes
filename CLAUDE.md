@@ -79,6 +79,15 @@ tail -20 ~/.granola-sync/sync.log
 - Throttle detail fetches (0.3s delay) and retry `ConnectionError` —
   the server drops rapid-fire connections.
 
+## Apple Notes gotchas (verified live 2026-11-28)
+
+- ~7s after any AppleScript write, Notes re-serializes the body
+  (emoji/CJK runs that were split into identical `<span>`s get merged;
+  modification date unchanged). Always fingerprint via
+  `fingerprint()` (canonicalizes), never hash a raw body; test any new
+  read-back logic with emoji in the content.
+- Adding one file attachment moves `count of attachments` by 2.
+
 ## Testing
 
 Unit-test pure logic anywhere (md→html, note building, escaping,
